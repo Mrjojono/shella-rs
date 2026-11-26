@@ -6,6 +6,7 @@ mod config;
 mod parsing;
 mod prompt;
 mod templates;
+mod ui;
 
 use clap::Parser;
 use cli::Cli;

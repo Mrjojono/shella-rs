@@ -44,6 +44,8 @@ pub enum Commands {
     Type { name: String },
     /// Afficher l'aide détaillée
     Help,
+    /// Ouvre l'interface plein écran
+    Ui,
 }
 
 #[derive(Debug, Subcommand)]
@@ -81,6 +83,7 @@ impl Cli {
             "type",
             "help",
             "exit",
+            "ui",
         ]
     }
 }

@@ -39,6 +39,9 @@ pub fn run(cli: &Cli, config: &Config) -> Result<()> {
             Ok(())
         }
 
+        // `ui` ouvre l'écran alternatif ; le reste du match reste le CLI classique.
+        Some(Commands::Ui) => crate::ui::run(config),
+
         Some(Commands::Templates) => {
             let templates = templates::list()?;
             if templates.is_empty() {
