@@ -1,4 +1,5 @@
-mod args;
+mod app;
+mod cli;
 mod cmd;
 mod commands;
 mod config;
@@ -6,7 +7,8 @@ mod parsing;
 mod prompt;
 mod templates;
 
-use cmd::ShellCommand;
+use clap::Parser;
+use cli::Cli;
 use parsing::ParserInput;
 use std::io::{self, Write};
 
@@ -18,71 +20,65 @@ fn main() {
 }
 
 fn run() -> anyhow::Result<()> {
-    // Options d'administration, traitées avant le lancement du shell.
-    let mut argv = std::env::args().skip(1);
+    let cli = Cli::parse();
 
-    if let Some(arg) = argv.next() {
-        match arg.as_str() {
-            "--setup" => {
-                let config = config::setup()?;
-                println!(
-                    "Config : template={:?}, git={}, projets={}",
-                    config.default_template, config.default_git, config.projects_dir
-                );
-                return Ok(());
-            }
-            "--refresh-templates" => {
-                templates::refresh()?;
-                println!(
-                    "Templates restaurés dans {}",
-                    templates::templates_dir()?.display()
-                );
-                return Ok(());
-            }
-            "--version" | "-V" => {
-                println!("shella-rs {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
-            }
-            "--help" | "-h" => {
-                println!("shella-rs — shell avec bootstrap de projets\n");
-                println!("Usage : shella-rs [--setup | --refresh-templates | --version]");
-                return Ok(());
-            }
-            other => {
-                eprintln!("argument inconnu : {other}");
-                std::process::exit(2);
-            }
+    if let Some(dir) = &cli.config_dir {
+        config::set_config_dir_override(dir);
+    }
+
+    if cli.setup {
+        config::setup()?;
+        if cli.command.is_none() {
+            return Ok(());
+        }
+    }
+
+    if cli.refresh_templates {
+        templates::refresh()?;
+        if cli.command.is_none() {
+            return Ok(());
         }
     }
 
     let config = config::load_or_onboard()?;
     templates::ensure_extracted()?;
 
+    // Mode "une commande" : `shella-rs project create demo --template rust`
+    if cli.command.is_some() {
+        return app::run(&cli, &config);
+    }
+
+    // Mode shell interactif
     loop {
         print!("$ ");
         io::stdout().flush()?;
 
-        let mut input = String::new();
-
-        // Ok(0) = EOF (Ctrl-D) : on quitte proprement.
-        if io::stdin().read_line(&mut input)? == 0 {
+        let mut line = String::new();
+        if io::stdin().read_line(&mut line)? == 0 {
             break;
         }
 
-        let parts = ParserInput::new(input).parse();
-
+        let parts = ParserInput::new(line).parse();
         if parts.is_empty() {
             continue;
         }
-
         if parts[0] == "exit" {
             break;
         }
 
-        let new_cmd = ShellCommand::new(&parts[0], &parts[1..], &config);
-        new_cmd.eval_command().unwrap_or_else(|err| {
-            eprintln!("Error executing command: {err:#}");
-        });
+        if cli::Cli::builtin_names().contains(&parts[0].as_str()) {
+            match Cli::try_parse_from(parts.clone()) {
+                Ok(shell_cli) => {
+                    app::run(&shell_cli, &config).unwrap_or_else(|err| eprintln!("Error: {err:#}"))
+                }
+                Err(err) => {
+                    err.print().expect("écriture du message clap");
+                }
+            }
+            continue;
+        }
+
+        cmd::run_external(&parts[0], &parts[1..])?;
     }
 
     Ok(())

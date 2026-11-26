@@ -1,98 +1,53 @@
-use crate::args::parse_args;
 use crate::config::{self, Config};
 use crate::prompt;
 use crate::templates;
 use anyhow::{Context, Result, bail};
+use std::path::Path;
 use std::process::Command;
 
-/// Actions proposées par le menu quand on tape `project` tout seul.
-const MENU: [&str; 3] = ["Créer un projet", "Lister les projets", "Annuler"];
-
-/**
- * fonction qui gère la commande `project` et ses sous-commandes
- * (create, list, et un menu interactif si aucune sous-commande n'est fournie).
- */
-pub fn handle_project(args: &[String], config: &Config) -> Result<()> {
-    let Some(subcommand) = args.first() else {
-        if !prompt::is_interactive() {
-            bail!("project: sous-commande manquante (utilisation : project <create|list>)");
-        }
-
-        return match prompt::ask_choice("Que veux-tu faire ?", &MENU, 0)? {
-            0 => handle_create(&[], config),
-            1 => list_projects(config),
-            _ => {
-                println!("Annulé.");
-                Ok(())
-            }
-        };
-    };
-
-    match subcommand.as_str() {
-        "create" => handle_create(&args[1..], config),
-        "list" => list_projects(config),
-        other => bail!("project: sous-commande inconnue {other:?}"),
-    }
-}
-
-fn handle_create(args: &[String], config: &Config) -> Result<()> {
-    let parsed = parse_args(args);
-
-    // Nom : argument positionnel, sinon question.
-    let project_name = match parsed.positional.first() {
-        Some(name) => name.clone(),
+/// Crée un projet. Les valeurs viennent de clap ; les manquantes sont demandées
+/// via `prompt.rs` uniquement si on est dans un terminal.
+pub fn create(
+    name: Option<&str>,
+    template: Option<&str>,
+    dir: Option<&Path>,
+    git_flags: (bool, bool),
+    config: &Config,
+) -> Result<()> {
+    let project_name = match name {
+        Some(name) => name.to_string(),
         None => {
             if !prompt::is_interactive() {
                 bail!("project create: nom du projet manquant");
             }
-
             prompt::ask_validated("Nom du projet :", validate_project_name)?
         }
     };
 
-    // Un nom passé en argument doit aussi être valide.
     if let Err(message) = validate_project_name(&project_name) {
         bail!("project create: {message}");
     }
 
-    // Template : `--template`, sinon config, sinon menu dynamique.
-    let template = match parsed.get_option("template") {
-        Some(template) => template.clone(),
-        None if !prompt::is_interactive() => config.default_template.clone(),
-        None => {
-            let available = templates::list()?;
+    let chosen = match template {
+        Some(name) => templates::find(name)?,
+        None if !prompt::is_interactive() => templates::find(&config.default_template)?,
+        None => choose_template(config)?,
+    };
 
-            if available.is_empty() {
-                bail!(
-                    "project create: aucun template dans {}",
-                    templates::templates_dir()?.display()
-                );
-            }
-
-            let names: Vec<&str> = available.iter().map(|item| item.name.as_str()).collect();
-            let default = names
-                .iter()
-                .position(|name| *name == config.default_template.as_str())
-                .unwrap_or(0);
-
-            let index = prompt::ask_choice("Template :", &names, default)?;
-            names[index].to_string()
+    let use_git = match git_flags {
+        (true, _) => true,
+        (_, true) => false,
+        _ if prompt::is_interactive() => {
+            prompt::ask_yes_no("Initialiser un dépôt git ?", config.default_git)?
         }
+        _ => config.default_git,
     };
 
-    // Git : `--git` / `--no-git`, sinon config, sinon question.
-    let use_git = if parsed.has_flag("git") {
-        true
-    } else if parsed.has_flag("no-git") {
-        false
-    } else if prompt::is_interactive() {
-        prompt::ask_yes_no("Initialiser un dépôt git ?", config.default_git)?
-    } else {
-        config.default_git
+    let base = match dir {
+        Some(dir) => dir.to_path_buf(),
+        None => config::expand_home(&config.projects_dir),
     };
-
-    let projects_dir = config::expand_home(&config.projects_dir);
-    let target = projects_dir.join(&project_name);
+    let target = base.join(&project_name);
 
     if target.exists() {
         bail!("project create: {} existe déjà", target.display());
@@ -101,33 +56,55 @@ fn handle_create(args: &[String], config: &Config) -> Result<()> {
     std::fs::create_dir_all(&target)
         .with_context(|| format!("création de {}", target.display()))?;
 
-    println!("→ création de {project_name:?} avec le template {template:?}");
+    println!(
+        "→ création de {project_name:?} avec le template {}",
+        chosen.name
+    );
 
-    if let Err(err) = templates::run(&template, &project_name, &target, use_git) {
-        // Pas de dossier à moitié créé derrière nous.
+    if let Err(err) = templates::run(&chosen, &project_name, &target, use_git) {
         let _ = std::fs::remove_dir_all(&target);
         return Err(err);
     }
 
-    // `git init` est fait par le CLI, pas par les scripts : c'est uniforme.
     if use_git {
-        let status = Command::new("git")
-            .arg("init")
-            .arg("-q")
-            .current_dir(&target)
-            .status()
-            .with_context(|| format!("git init dans {}", target.display()))?;
-
-        if !status.success() {
-            bail!("git init a échoué dans {}", target.display());
-        }
+        init_git_repo(&target)?;
     }
 
     println!("Projet créé dans {}", target.display());
     Ok(())
 }
 
-fn list_projects(config: &Config) -> Result<()> {
+/// Menu interactif des templates, avec la description lue dans le script.
+fn choose_template(config: &Config) -> Result<templates::Template> {
+    let available = templates::list()?;
+
+    if available.is_empty() {
+        bail!(
+            "project create: aucun template dans {}",
+            templates::templates_dir()?.display()
+        );
+    }
+
+    let labels: Vec<String> = available
+        .iter()
+        .map(|item| format!("{} — {}", item.name, item.description))
+        .collect();
+    let refs: Vec<&str> = labels.iter().map(|label| label.as_str()).collect();
+
+    let default = available
+        .iter()
+        .position(|item| item.name.as_str() == config.default_template.as_str())
+        .unwrap_or(0);
+
+    let index = prompt::ask_choice("Template :", &refs, default)?;
+
+    available
+        .into_iter()
+        .nth(index)
+        .context("choix de template invalide")
+}
+
+pub fn list(config: &Config) -> Result<()> {
     let projects_dir = config::expand_home(&config.projects_dir);
 
     if !projects_dir.exists() {
@@ -145,10 +122,10 @@ fn list_projects(config: &Config) -> Result<()> {
     {
         let path = entry?.path();
 
-        if path.is_dir() {
-            if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                names.push(name.to_string());
-            }
+        if path.is_dir()
+            && let Some(name) = path.file_name().and_then(|name| name.to_str())
+        {
+            names.push(name.to_string());
         }
     }
 
@@ -161,6 +138,21 @@ fn list_projects(config: &Config) -> Result<()> {
         for name in names {
             println!("  {name}");
         }
+    }
+
+    Ok(())
+}
+
+fn init_git_repo(target: &Path) -> Result<()> {
+    let status = Command::new("git")
+        .arg("init")
+        .arg("-q")
+        .current_dir(target)
+        .status()
+        .with_context(|| format!("git init dans {}", target.display()))?;
+
+    if !status.success() {
+        bail!("git init a échoué dans {}", target.display());
     }
 
     Ok(())

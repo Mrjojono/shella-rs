@@ -41,21 +41,11 @@ impl ParserInput {
 
                 '\\' if in_double_quote => {
                     token_started = true;
-
-                    if let Some(next) = chars.next() {
-                        match next {
-                            '"' | '\\' | '$' | '`' => current.push(next),
-                            _ => {
-                                current.push('\\');
-                                current.push(next);
-                            }
-                        }
-                    }
+                    push_double_quote_escape(&mut chars, &mut current);
                 }
 
                 '\\' if !in_single_quote && !in_double_quote => {
                     token_started = true;
-
                     if let Some(next) = chars.next() {
                         current.push(next);
                     }
@@ -78,5 +68,22 @@ impl ParserInput {
         }
 
         args
+    }
+}
+
+fn push_double_quote_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    current: &mut String,
+) {
+    let Some(next) = chars.next() else {
+        return;
+    };
+
+    match next {
+        '"' | '\\' | '$' | '`' => current.push(next),
+        _ => {
+            current.push('\\');
+            current.push(next);
+        }
     }
 }

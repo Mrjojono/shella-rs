@@ -6,9 +6,9 @@ use std::process::Command;
 /// Scripts embarqués dans le binaire à la compilation.
 /// Clé = nom du template, valeur = contenu du script.
 const BUILTINS: &[(&str, &str)] = &[
-    ("rust", include_str!("../templates/rust.sh")),
-    ("node", include_str!("../templates/node.sh")),
-    ("vide", include_str!("../templates/vide.sh")),
+    ("rust", include_str!("templates/rust.sh")),
+    ("node", include_str!("templates/node.sh")),
+    ("vide", include_str!("templates/vide.sh")),
 ];
 
 pub struct Template {
@@ -22,8 +22,21 @@ pub fn templates_dir() -> Result<PathBuf> {
     Ok(config::config_dir()?.join("templates"))
 }
 
-fn script_path(name: &str) -> Result<PathBuf> {
-    Ok(templates_dir()?.join(format!("{name}.sh")))
+/// Trouve un template par son nom.
+pub fn find(name: &str) -> Result<Template> {
+    list()?
+        .into_iter()
+        .find(|template| template.name == name)
+        .with_context(|| {
+            let dir = templates_dir()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|_| "?".to_string());
+
+            format!(
+                "template {name:?} introuvable dans {dir} — disponibles : {}",
+                names().unwrap_or_default().join(", ")
+            )
+        })
 }
 
 /// Extrait les scripts embarqués s'ils n'existent pas déjà.
@@ -120,34 +133,26 @@ pub fn names() -> Result<Vec<String>> {
     Ok(list()?.into_iter().map(|template| template.name).collect())
 }
 
-/// Exécute un template : `bash <script> <nom-du-projet> <dossier-cible>`.
-///
-/// Le nom et le dossier sont passés comme arguments séparés (pas de `sh -c`),
-/// donc impossible de s'échapper via des caractères spéciaux.
-pub fn run(template: &str, project_name: &str, target: &Path, use_git: bool) -> Result<()> {
-    let script = script_path(template)?;
-
-    if !script.exists() {
-        let available = names().unwrap_or_default().join(", ");
-        bail!(
-            "template {template:?} introuvable ({}) — disponibles : {available}",
-            script.display()
-        );
+// Exécute un template : `bash <script> <nom-du-projet> <dossier-cible>`.
+pub fn run(template: &Template, project_name: &str, target: &Path, use_git: bool) -> Result<()> {
+    if !template.path.exists() {
+        bail!("script introuvable : {}", template.path.display());
     }
 
     let status = Command::new("bash")
-        .arg(&script)
+        .arg(&template.path)
         .arg(project_name)
         .arg(target)
         .env("SHELLA_PROJECT_NAME", project_name)
         .env("SHELLA_TARGET_DIR", target)
         .env("SHELLA_GIT", if use_git { "1" } else { "0" })
         .status()
-        .with_context(|| format!("exécution de {}", script.display()))?;
+        .with_context(|| format!("exécution de {}", template.path.display()))?;
 
     if !status.success() {
         bail!(
-            "le template {template:?} a échoué (code {:?})",
+            "le template {} a échoué (code {:?})",
+            template.name,
             status.code()
         );
     }
